@@ -38,16 +38,17 @@ type RecentConsultation = {
 function mapPatient(p: any): Patient {
   return {
     id: p.id || null,
-    first_name: p.first_name || "",
-    surname: p.surname || p.last_name || "",
+    first_name: p.first_name || p.firstName || "",
+    surname: p.surname || p.last_name || p.lastName || "",
     patient_id:
-      p.patient_id ||
       p.identity_number ||
-      p.id_number ||
       p.national_id ||
+      p.id_number ||
+      p.nationalId ||
+      p.patient_id ||
       "",
     date_of_birth:
-      p.date_of_birth || p.dob || "",
+      p.date_of_birth || p.dob || p.dateOfBirth || "",
     gender: p.gender || "",
     mobile:
       p.mobile || p.mobile_number || p.phone || "",
@@ -58,6 +59,24 @@ function mapPatient(p: any): Patient {
 function isUUID(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
     value
+  );
+}
+
+function identityKey(value?: string): string {
+  return String(value || "").replace(/\s+/g, "").toUpperCase();
+}
+
+function validIdentity(value?: string): boolean {
+  const key = identityKey(value);
+  return /^[A-Z0-9][A-Z0-9./-]{0,63}$/.test(key) && !isUUID(key);
+}
+
+function demographicConflict(external: Patient, local: Patient): boolean {
+  const name = (v?: string) => String(v || "").trim().replace(/\s+/g, " ").toLowerCase();
+  return Boolean(
+    (external.first_name && local.first_name && name(external.first_name) !== name(local.first_name)) ||
+    (external.surname && local.surname && name(external.surname) !== name(local.surname)) ||
+    (external.date_of_birth && local.date_of_birth && external.date_of_birth.slice(0, 10) !== local.date_of_birth.slice(0, 10))
   );
 }
 
@@ -81,6 +100,12 @@ export default function ConsultationPage() {
   const [referralSource, setReferralSource] =
     useState("");
   const [triage, setTriage] = useState<any>(null);
+  const [externalPatient, setExternalPatient] = useState<Patient | null>(null);
+  const [matchState, setMatchState] = useState<"idle" | "missing" | "review" | "linked" | "error">("idle");
+  const [identityVerified, setIdentityVerified] = useState(false);
+  const [registering, setRegistering] = useState(false);
+  const referralBusy = useRef(false);
+  const consultationVersion = useRef(0);
 
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
@@ -192,6 +217,7 @@ export default function ConsultationPage() {
 
   async function loadPatientById(id: string) {
     if (!isUUID(id)) return;
+    const version = consultationVersion.current;
 
     const { data, error } = await supabase
       .from("patients")
@@ -204,13 +230,24 @@ export default function ConsultationPage() {
       return;
     }
 
-    if (data) {
+    if (data && version === consultationVersion.current && !referralBusy.current) {
       selectPatient(mapPatient(data));
     }
   }
 
   function selectPatient(patient: Patient) {
     setSelectedPatient(patient);
+    setConsent(false);
+    if (!referralBusy.current) {
+      consultationVersion.current += 1;
+      stopRecording();
+      setTranscript("");
+      transcriptRef.current = "";
+      setSoapNote("");
+      setPhotoFile(null);
+      setPhotoPreview("");
+      setImageAnalysis("");
+    }
 
     setSearch(
       `${patient.first_name} ${patient.surname}`
@@ -224,46 +261,51 @@ export default function ConsultationPage() {
     }
   }
 
-  async function findExistingPatient(
-    external: Patient
-  ): Promise<Patient | null> {
-    const identity = external.patient_id?.trim();
+  async function findExistingPatients(external: Patient): Promise<Patient[]> {
+    if (!validIdentity(external.patient_id)) return [];
+    const { data, error } = await supabase.rpc("cs_find_referral_patient", {
+      p_identity: identityKey(external.patient_id),
+    });
+    if (error) throw new Error("Patient matching failed: " + error.message);
+    return (data || []).map(mapPatient);
+  }
 
-    // Search locally loaded records first.
-    if (identity) {
-      const local = patients.find(
-        (p) => p.patient_id === identity
-      );
-
-      if (local) return local;
-    }
-
-    // Avoid assuming which optional identity
-    // columns exist in the patients table.
-    const { data, error } = await supabase
-      .from("patients")
-      .select("*")
-      .limit(500);
-
-    if (error) {
-      console.error(
-        "Patient matching failed:",
-        error.message
-      );
-      return null;
-    }
-
-    const matches = (data || [])
-      .map(mapPatient)
-      .filter((p) => {
-        if (!identity) return false;
-        return p.patient_id === identity;
+  async function registerReferralPatient() {
+    if (!referral || !externalPatient || !identityVerified || matchState !== "missing" || referralBusy.current) return;
+    if (!validIdentity(externalPatient.patient_id)) return;
+    referralBusy.current = true;
+    setRegistering(true);
+    setMessage("");
+    try {
+      const { data, error } = await supabase.rpc("cs_register_referral_patient", {
+        p_identity: identityKey(externalPatient.patient_id),
+        p_first_name: externalPatient.first_name,
+        p_surname: externalPatient.surname,
+        p_dob: externalPatient.date_of_birth ? externalPatient.date_of_birth.slice(0, 10) : null,
+        p_gender: externalPatient.gender || null,
+        p_mobile: externalPatient.mobile || null,
+        p_email: externalPatient.email || null,
+        p_source: referralSource,
       });
-
-    // Never select an ambiguous patient.
-    return matches.length === 1
-      ? matches[0]
-      : null;
+      if (error) throw new Error(error.message);
+      const rows = (data || []).map(mapPatient);
+      if (rows.length !== 1 || !rows[0].id || !isUUID(rows[0].id) || demographicConflict(externalPatient, rows[0])) {
+        setMatchState("review");
+        setMessage("Patient identity requires administrator review. Consultation remains unlinked.");
+        return;
+      }
+      selectPatient(rows[0]);
+      setMatchState("linked");
+      setIdentityVerified(false);
+      setMessage("Patient registered or linked successfully. Confirm AI documentation consent before recording.");
+    } catch (error) {
+      setMessage("Patient registration failed: " + errorMessage(error));
+      setMatchState("error");
+      setIdentityVerified(false);
+    } finally {
+      setRegistering(false);
+      referralBusy.current = false;
+    }
   }
 
   async function unlockReferral(
@@ -287,8 +329,23 @@ export default function ConsultationPage() {
       return;
     }
 
+    if (referralBusy.current) return;
+    referralBusy.current = true;
+    consultationVersion.current += 1;
+    stopRecording();
     setLoading(true);
     setMessage("");
+    setExternalPatient(null);
+    setMatchState("idle");
+    setIdentityVerified(false);
+    setReferralSource("");
+    setTranscript("");
+    transcriptRef.current = "";
+    setSoapNote("");
+    setPhotoFile(null);
+    setPhotoPreview("");
+    setImageAnalysis("");
+    sessionStorage.removeItem("carescriber_selected_patient_id");
     setReferral(null);
     setSelectedPatient(null);
     setTriage(null);
@@ -427,45 +484,43 @@ const headers = {
         transcriptRef.current = text;
       }
 
-      const externalPatient =
-        mapPatient(
-          openData.patient ||
-            lookupData.patient ||
-            {}
-        );
+      const external = mapPatient(openData.patient || lookupData.patient || {});
+      // External UUIDs are not assumed to be CareScriber patient UUIDs.
+      setExternalPatient({ ...external, id: null });
+      setSearch(external.patient_id || `${external.first_name} ${external.surname}`.trim());
 
-      const existing =
-        await findExistingPatient(
-          externalPatient
-        );
-
-      if (existing?.id) {
-        selectPatient(existing);
-
-        setMessage(
-          "Referral opened. Existing CareScriber patient loaded. Confirm AI documentation consent before recording."
-        );
+      if (!validIdentity(external.patient_id)) {
+        setMatchState("review");
+        setMessage("Referral retrieved, but a usable national ID or passport was not supplied. Verify identity with the referring service.");
+        return;
+      }
+      const matches = await findExistingPatients(external);
+      if (matches.length > 1 || (matches.length === 1 && demographicConflict(external, matches[0]))) {
+        setMatchState("review");
+        setMessage("Multiple records or conflicting demographics found. Do not link or register until the clinical administrator resolves the identity.");
+      } else if (matches.length === 1 && matches[0].id && isUUID(matches[0].id)) {
+        selectPatient(matches[0]);
+        setMatchState("linked");
+        setMessage("Referral opened. Existing CareScriber patient loaded. Confirm AI documentation consent before recording.");
+      } else if (matches.length === 0 && external.first_name.trim() && external.surname.trim()) {
+        setMatchState("missing");
+        setMessage("Referral opened. No accessible CareScriber patient matched. Verify the imported details below, then register and open consultation.");
       } else {
-        // Display external demographics without
-        // pretending they are a CareScriber row.
-        setSelectedPatient(externalPatient);
-
-        setSearch(
-          `${externalPatient.first_name} ${externalPatient.surname}`
-        );
-
-        setMessage(
-          "Referral opened. Patient details retrieved, but no unique CareScriber patient record was matched. Verify and register or link the patient before saving."
-        );
+        setMatchState("review");
+        setMessage("Patient details are incomplete. Verify the referral with the referring service.");
       }
     } catch (error) {
+      setMatchState("error");
       setMessage(errorMessage(error));
     } finally {
       setLoading(false);
+      referralBusy.current = false;
     }
   }
 
   async function searchPatients() {
+    if (referral || referralBusy.current) return;
+    const version = consultationVersion.current;
     const term = search
       .trim()
       .toLowerCase();
@@ -484,6 +539,7 @@ const headers = {
       return;
     }
 
+    if (referralBusy.current || version !== consultationVersion.current) return;
     const matches = (data || [])
       .map(mapPatient)
       .filter((p) =>
@@ -634,6 +690,7 @@ const headers = {
       return;
     }
 
+    const version = consultationVersion.current;
     setAnalyzing(true);
 
     try {
@@ -657,9 +714,9 @@ const headers = {
         );
       }
 
-      setImageAnalysis(
-        data.analysis || ""
-      );
+      if (version === consultationVersion.current) {
+        setImageAnalysis(data.analysis || "");
+      }
     } catch (error) {
       setMessage(errorMessage(error));
     } finally {
@@ -786,7 +843,13 @@ decisions require clinician verification.
   }
 
   function newConsultation() {
+    if (referralBusy.current) return;
+    consultationVersion.current += 1;
     stopRecording();
+    setExternalPatient(null);
+    setMatchState("idle");
+    setIdentityVerified(false);
+    transcriptRef.current = "";
 
     setSelectedPatient(null);
     setReferral(null);
@@ -872,6 +935,7 @@ decisions require clinician verification.
 
         <button
           style={button}
+          disabled={loading || registering}
           onClick={newConsultation}
         >
           New Consultation
@@ -886,6 +950,7 @@ decisions require clinician verification.
         <input
           style={input}
           placeholder="Referral code"
+          disabled={loading || registering}
           value={referralCode}
           onChange={(e) =>
             setReferralCode(
@@ -901,6 +966,7 @@ decisions require clinician verification.
           type="password"
           autoComplete="off"
           placeholder="Six-digit consent token"
+          disabled={loading || registering}
           value={consentToken}
           onChange={(e) =>
             setConsentToken(e.target.value)
@@ -911,7 +977,7 @@ decisions require clinician verification.
 
         <button
           style={button}
-          disabled={loading}
+          disabled={loading || registering}
           onClick={() =>
             void unlockReferral()
           }
@@ -964,6 +1030,33 @@ decisions require clinician verification.
 
         <hr />
 
+        {referral && externalPatient && matchState !== "linked" && (
+          <div style={{ background: "#f0fdf4", padding: 20, borderRadius: 15, marginTop: 15 }}>
+            <h2>Imported Referral Patient</h2>
+            <p><strong>Name:</strong> {externalPatient.first_name} {externalPatient.surname}</p>
+            <p><strong>ID / Passport:</strong> {externalPatient.patient_id || "Not supplied"}</p>
+            <p><strong>DOB:</strong> {externalPatient.date_of_birth || "Not supplied"}</p>
+            <p><strong>Mobile:</strong> {externalPatient.mobile || "Not supplied"}</p>
+            <p><strong>Gender:</strong> {externalPatient.gender || "Not supplied"}</p>
+            {matchState === "missing" && (
+              <>
+                <label style={{ display: "block", marginBottom: 15 }}>
+                  <input type="checkbox" checked={identityVerified} disabled={registering}
+                    onChange={(e) => setIdentityVerified(e.target.checked)} />
+                  I verified the patient's identity and demographics and confirmed no existing record should be used.
+                </label>
+                <button style={button} disabled={!identityVerified || registering || loading}
+                  onClick={() => void registerReferralPatient()}>
+                  {registering ? "Registering..." : "Register & Open Consultation"}
+                </button>
+              </>
+            )}
+            {matchState === "review" && <p>Registration blocked until the identity discrepancy is resolved.</p>}
+            {matchState === "error" && <p>Retry Unlock Referral after correcting the database or access error.</p>}
+          </div>
+        )}
+
+        {!referral && !loading && <>
         <h2>Find Patient</h2>
 
         <input
@@ -1020,6 +1113,8 @@ decisions require clinician verification.
               {p.patient_id}
             </button>
           ))}
+
+        </>}
 
         {selectedPatient && (
           <div
@@ -1174,6 +1269,7 @@ decisions require clinician verification.
         <label>
           <input
             type="checkbox"
+            disabled={!selectedPatient?.id || loading || registering}
             checked={consent}
             onChange={(e) =>
               setConsent(e.target.checked)
@@ -1193,7 +1289,7 @@ decisions require clinician verification.
             ...button,
             background: "#16a34a",
           }}
-          disabled={recording}
+          disabled={recording || !selectedPatient?.id || loading || registering}
           onClick={startRecording}
         >
           Start Recording
@@ -1279,6 +1375,7 @@ decisions require clinician verification.
 
         <button
           style={button}
+          disabled={!selectedPatient?.id || loading || registering}
           onClick={() =>
             void generateSoap()
           }
@@ -1316,6 +1413,7 @@ decisions require clinician verification.
 
         <hr />
 
+        {!referral && !loading && !selectedPatient && <>
         <h2>Recent Consultations</h2>
 
         {recent.map((item) => (
@@ -1353,6 +1451,7 @@ decisions require clinician verification.
             </button>
           </div>
         ))}
+        </>}
       </section>
     </main>
   );
