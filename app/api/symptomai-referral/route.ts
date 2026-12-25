@@ -1,157 +1,61 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { timingSafeEqual } from "node:crypto";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const supabaseUrl =
-  process.env.NEXT_PUBLIC_SUPABASE_URL;
-
-const supabaseServiceRoleKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-const careScriberApiSecret =
-  process.env.CARESCRIBER_API_SECRET;
-
 const REFERRAL_TABLE = "symptomai_referrals";
 
-// ==========================================
-// TYPES
-// ==========================================
-
-type SymptomAIReferralBody = {
-  referralCode?: string;
-  referral_code?: string;
-
-  consentToken?: string;
-  consent_token?: string;
-
-  patientFirstName?: string;
-  patient_first_name?: string;
-
-  patientSurname?: string;
-  patient_surname?: string;
-
-  patientName?: string;
-  patient_name?: string;
-
-  patientId?: string;
-  patient_id?: string;
-
-  nationalId?: string;
-  national_id?: string;
-
-  dateOfBirth?: string;
-  date_of_birth?: string;
-  dob?: string;
-  gender?: string;
-
-  patientEmail?: string;
-  patient_email?: string;
-  email?: string;
-
-  patientMobile?: string;
-  patient_mobile?: string;
-  mobile?: string;
-  phone?: string;
-
-  consultationReason?: string;
-  consultation_reason?: string;
-
-  paymentStatus?: string;
-  payment_status?: string;
-
-  queueStatus?: string;
-  queue_status?: string;
-
-  referralStatus?: string;
-  referral_status?: string;
-
-  consultationFee?: number | string;
-  consultation_fee?: number | string;
-
-  currency?: string;
-
-  stripeSessionId?: string;
-  stripe_session_id?: string;
-
-  stripePaymentIntentId?: string;
-  stripe_payment_intent_id?: string;
-
-  paidAt?: string;
-  paid_at?: string;
-
-  source?: string;
-
-  [key: string]: unknown;
-};
-
-type ReferralRecord = {
-  id?: string;
-  referral_code?: string | null;
-  consent_token?: string | null;
-
-  patient_first_name?: string | null;
-  patient_surname?: string | null;
-  patient_name?: string | null;
-
-  patient_id?: string | null;
-  national_id?: string | null;
-
-  date_of_birth?: string | null;
-  gender?: string | null;
-
-  email?: string | null;
-  mobile?: string | null;
-
-  consultation_reason?: string | null;
-
-  payment_status?: string | null;
-  queue_status?: string | null;
-  referral_status?: string | null;
-
-  consultation_fee?: number | null;
-  currency?: string | null;
-
-  stripe_checkout_session_id?: string | null;
-  stripe_payment_intent_id?: string | null;
-
-  paid_at?: string | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-
-  source?: string | null;
-
-  [key: string]: unknown;
-};
-
-type ReleaseResult = {
-  referral: ReferralRecord;
-  created: boolean;
-  updateMode: "complete" | "compatible";
-};
+type Body = Record<string, unknown>;
+type ReferralRecord = Record<string, any>;
 
 // ==========================================
 // SUPABASE
 // ==========================================
 
 function getSupabaseAdmin() {
-  if (!supabaseUrl || !supabaseServiceRoleKey) {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!url || !key) {
     throw new Error(
-      "CareScriber Supabase server environment variables are missing."
+      "CareScriber Supabase configuration missing."
     );
   }
 
-  return createClient(
-    supabaseUrl,
-    supabaseServiceRoleKey,
+  return createClient(url, key, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  });
+}
+
+// ==========================================
+// RESPONSE HELPERS
+// ==========================================
+
+function respond(
+  body: Record<string, unknown>,
+  status = 200
+) {
+  return NextResponse.json(body, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+function fail(error: string, status = 400) {
+  return respond(
     {
-      auth: {
-        autoRefreshToken: false,
-        persistSession: false,
-      },
-    }
+      success: false,
+      released: false,
+      error,
+    },
+    status
   );
 }
 
@@ -167,11 +71,28 @@ function cleanString(
     return null;
   }
 
-  const cleaned = value.trim();
+  const result = value.trim();
 
-  return cleaned
-    ? cleaned.substring(0, maxLength)
+  return result
+    ? result.substring(0, maxLength)
     : null;
+}
+
+function firstString(
+  body: Body,
+  keys: string[],
+  maxLength = 500
+): string | null {
+  for (const key of keys) {
+    const value = cleanString(
+      body[key],
+      maxLength
+    );
+
+    if (value) return value;
+  }
+
+  return null;
 }
 
 function normaliseReferralCode(
@@ -182,35 +103,21 @@ function normaliseReferralCode(
     .toUpperCase();
 }
 
-function firstString(
-  body: SymptomAIReferralBody,
-  keys: Array<keyof SymptomAIReferralBody>,
-  maxLength = 500
-): string | null {
-  for (const key of keys) {
-    const value = cleanString(body[key], maxLength);
-
-    if (value) {
-      return value;
-    }
-  }
-
-  return null;
-}
-
 function normalisePaymentStatus(
-  value: string | null
+  value: unknown
 ): string {
   const status = String(value || "")
     .trim()
     .toLowerCase();
 
   if (
-    status === "paid" ||
-    status === "complete" ||
-    status === "completed" ||
-    status === "succeeded" ||
-    status === "success"
+    [
+      "paid",
+      "complete",
+      "completed",
+      "succeeded",
+      "success",
+    ].includes(status)
   ) {
     return "paid";
   }
@@ -218,79 +125,45 @@ function normalisePaymentStatus(
   return status;
 }
 
+function isValidEmail(
+  value: string | null
+): boolean {
+  return (
+    !value ||
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+  );
+}
+
+function isValidDate(
+  value: string | null
+): boolean {
+  return (
+    !value ||
+    Number.isFinite(Date.parse(value))
+  );
+}
+
 function parseAmount(value: unknown): number {
   if (
-    typeof value === "number" &&
-    Number.isFinite(value)
+    typeof value === "number" ||
+    typeof value === "string"
   ) {
-    return value;
-  }
+    const amount = Number(value);
 
-  if (typeof value === "string") {
-    const parsed = Number(value);
-
-    if (Number.isFinite(parsed)) {
-      return parsed;
+    if (
+      Number.isFinite(amount) &&
+      amount >= 0
+    ) {
+      return amount;
     }
   }
 
   return 250;
 }
 
-function isValidDate(value: string | null): boolean {
-  return !value || !Number.isNaN(Date.parse(value));
-}
-
-function isValidEmail(value: string | null): boolean {
-  return !value || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
-}
-
 // ==========================================
 // API AUTHENTICATION
 // ==========================================
-
-function getApiSecretFromRequest(
-  req: NextRequest
-): string | null {
-  const authorization =
-    req.headers.get("authorization");
-
-  if (
-    authorization
-      ?.toLowerCase()
-      .startsWith("bearer ")
-  ) {
-    return authorization.slice(7).trim();
-  }
-
-  return (
-    req.headers.get("x-api-key") ||
-    req.headers.get("x-carescriber-secret")
-  );
-}
-
-function safeEqual(
-  supplied: string,
-  expected: string
-): boolean {
-  if (supplied.length !== expected.length) {
-    return false;
-  }
-
-  let difference = 0;
-
-  for (
-    let index = 0;
-    index < supplied.length;
-    index += 1
-  ) {
-    difference |=
-      supplied.charCodeAt(index) ^
-      expected.charCodeAt(index);
-  }
-
-  return difference === 0;
-}
 
 function validateApiSecret(
   req: NextRequest
@@ -299,36 +172,46 @@ function validateApiSecret(
   status: number;
   error?: string;
 } {
-  if (!careScriberApiSecret) {
+  const expected =
+    process.env.CARESCRIBER_API_SECRET?.trim();
+
+  if (!expected) {
     return {
       valid: false,
-      status: 500,
-      error:
-        "CARESCRIBER_API_SECRET is not configured in CareScriber.",
+      status: 503,
+      error: "CareScriber API secret missing.",
     };
   }
 
-  const suppliedSecret =
-    getApiSecretFromRequest(req);
+  const authorization =
+    req.headers.get("authorization");
 
-  if (!suppliedSecret) {
+  const supplied =
+    authorization
+      ?.match(/^Bearer (.+)$/i)?.[1]
+      ?.trim() ||
+    req.headers.get("x-api-key") ||
+    req.headers.get("x-carescriber-secret");
+
+  if (!supplied) {
     return {
       valid: false,
       status: 401,
-      error: "Missing CareScriber API authentication.",
+      error: "Missing API authentication.",
     };
   }
 
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(expected);
+
   if (
-    !safeEqual(
-      suppliedSecret,
-      careScriberApiSecret
-    )
+    a.length !== b.length ||
+    !timingSafeEqual(a, b)
   ) {
     return {
       valid: false,
       status: 401,
-      error: "Invalid CareScriber API authentication.",
+      error: "Invalid API authentication.",
     };
   }
 
@@ -339,459 +222,13 @@ function validateApiSecret(
 }
 
 // ==========================================
-// EXISTING SYMPTOMAI REFERRAL PAYLOAD
-// ==========================================
-
-function buildReferralPayload(
-  body: SymptomAIReferralBody
-): ReferralRecord {
-  const now = new Date().toISOString();
-
-  const referralCode = normaliseReferralCode(
-    body.referralCode || body.referral_code
-  );
-
-  const patientFirstName = firstString(
-    body,
-    ["patientFirstName", "patient_first_name"],
-    100
-  );
-
-  const patientSurname = firstString(
-    body,
-    ["patientSurname", "patient_surname"],
-    100
-  );
-
-  const suppliedPatientName = firstString(
-    body,
-    ["patientName", "patient_name"],
-    200
-  );
-
-  const combinedPatientName =
-    [patientFirstName, patientSurname]
-      .filter(Boolean)
-      .join(" ") || null;
-
-  const patientName =
-    suppliedPatientName ||
-    combinedPatientName ||
-    "SymptomAI Patient";
-
-  const patientId = firstString(
-    body,
-    [
-      "patientId",
-      "patient_id",
-      "nationalId",
-      "national_id",
-    ],
-    200
-  );
-
-  const nationalId = firstString(
-    body,
-    [
-      "nationalId",
-      "national_id",
-      "patientId",
-      "patient_id",
-    ],
-    200
-  );
-
-  const patientEmail = firstString(
-    body,
-    ["patientEmail", "patient_email", "email"],
-    200
-  );
-
-  const patientMobile = firstString(
-    body,
-    [
-      "patientMobile",
-      "patient_mobile",
-      "mobile",
-      "phone",
-    ],
-    50
-  );
-
-  const dateOfBirth = firstString(
-    body,
-    ["dateOfBirth", "date_of_birth", "dob"],
-    30
-  );
-
-  const suppliedPaidAt = firstString(
-    body,
-    ["paidAt", "paid_at"],
-    50
-  );
-
-  return {
-    referral_code: referralCode,
-
-    consent_token: firstString(
-      body,
-      ["consentToken", "consent_token"],
-      100
-    ),
-
-    patient_first_name: patientFirstName,
-    patient_surname: patientSurname,
-    patient_name: patientName,
-
-    patient_id: patientId,
-    national_id: nationalId,
-
-    date_of_birth: dateOfBirth,
-
-    gender: firstString(body, ["gender"], 50),
-
-    email: patientEmail,
-    mobile: patientMobile,
-
-    consultation_reason: firstString(
-      body,
-      ["consultationReason", "consultation_reason"],
-      1000
-    ),
-
-    payment_status: "paid",
-    queue_status: "waiting",
-    referral_status: "ready_for_doctor",
-
-    consultation_fee: parseAmount(
-      body.consultationFee ??
-      body.consultation_fee
-    ),
-
-    currency: (
-      firstString(body, ["currency"], 10) ||
-      "ZAR"
-    ).toUpperCase(),
-
-    stripe_checkout_session_id: firstString(
-      body,
-      ["stripeSessionId", "stripe_session_id"],
-      255
-    ),
-
-    stripe_payment_intent_id: firstString(
-      body,
-      [
-        "stripePaymentIntentId",
-        "stripe_payment_intent_id",
-      ],
-      255
-    ),
-
-    paid_at: suppliedPaidAt || now,
-
-    source:
-      firstString(body, ["source"], 100) ||
-      "symptomai",
-
-    updated_at: now,
-  };
-}
-
-function validateReferralPayload(
-  payload: ReferralRecord
-): string | null {
-  if (!payload.referral_code) {
-    return "Referral code is required.";
-  }
-
-  if (!payload.consent_token) {
-    return "Consent token is required.";
-  }
-
-  if (!payload.consultation_reason) {
-    return "Reason for consultation or prescription request is required.";
-  }
-
-  if (!isValidEmail(payload.email || null)) {
-    return "The patient email address is invalid.";
-  }
-
-  if (!isValidDate(payload.date_of_birth || null)) {
-    return "The patient date of birth is invalid.";
-  }
-
-  if (!isValidDate(payload.paid_at || null)) {
-    return "The Stripe payment date is invalid.";
-  }
-
-  return null;
-}
-
-// ==========================================
-// EXISTING REFERRAL LOOKUP
-// ==========================================
-
-async function findExistingReferral(
-  referralCode: string
-): Promise<ReferralRecord | null> {
-  const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase
-    .from(REFERRAL_TABLE)
-    .select("*")
-    .ilike("referral_code", referralCode)
-    .order("created_at", { ascending: false })
-    .limit(1);
-
-  if (error) {
-    throw new Error(
-      "CareScriber referral lookup failed: " +
-      error.message
-    );
-  }
-
-  if (!data || data.length === 0) {
-    return null;
-  }
-
-  return data[0] as ReferralRecord;
-}
-
-function removeUndefinedValues(
-  record: Record<string, unknown>
-): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(record).filter(
-      ([, value]) => value !== undefined
-    )
-  );
-}
-
-function buildCompatiblePayload(
-  payload: ReferralRecord
-): Record<string, unknown> {
-  return removeUndefinedValues({
-    referral_code: payload.referral_code,
-    consent_token: payload.consent_token,
-    patient_name: payload.patient_name,
-    patient_id: payload.patient_id,
-
-    email: payload.email,
-    mobile: payload.mobile,
-
-    consultation_reason:
-      payload.consultation_reason,
-
-    payment_status: "paid",
-    queue_status: "waiting",
-    referral_status: "ready_for_doctor",
-
-    updated_at: payload.updated_at,
-  });
-}
-
-// ==========================================
-// EXISTING SYMPTOMAI UPDATE
-// ==========================================
-
-async function updateExistingReferral(
-  existingReferral: ReferralRecord,
-  payload: ReferralRecord
-): Promise<{
-  referral: ReferralRecord;
-  updateMode: "complete" | "compatible";
-}> {
-  const supabase = getSupabaseAdmin();
-
-  if (!existingReferral.id) {
-    throw new Error(
-      "Existing referral has no Supabase ID."
-    );
-  }
-
-  const completePayload: Record<string, unknown> = {
-    ...payload,
-  };
-
-  delete completePayload.id;
-  delete completePayload.created_at;
-
-  const completeResult = await supabase
-    .from(REFERRAL_TABLE)
-    .update(removeUndefinedValues(completePayload))
-    .eq("id", existingReferral.id)
-    .select("*")
-    .single();
-
-  if (!completeResult.error && completeResult.data) {
-    return {
-      referral: completeResult.data as ReferralRecord,
-      updateMode: "complete",
-    };
-  }
-
-  console.warn(
-    "Complete update failed for " +
-      payload.referral_code +
-      ". Trying compatible inbox fields.",
-    completeResult.error?.message
-  );
-
-  const compatibleResult = await supabase
-    .from(REFERRAL_TABLE)
-    .update(buildCompatiblePayload(payload))
-    .eq("id", existingReferral.id)
-    .select("*")
-    .single();
-
-  if (
-    compatibleResult.error ||
-    !compatibleResult.data
-  ) {
-    throw new Error(
-      "CareScriber referral update failed: " +
-      (
-        compatibleResult.error?.message ||
-        completeResult.error?.message ||
-        "Unknown Supabase error."
-      )
-    );
-  }
-
-  return {
-    referral:
-      compatibleResult.data as ReferralRecord,
-    updateMode: "compatible",
-  };
-}
-
-// ==========================================
-// EXISTING SYMPTOMAI INSERT
-// ==========================================
-
-async function insertNewReferral(
-  payload: ReferralRecord
-): Promise<{
-  referral: ReferralRecord;
-  updateMode: "complete" | "compatible";
-}> {
-  const supabase = getSupabaseAdmin();
-
-  const now = new Date().toISOString();
-
-  const completePayload =
-    removeUndefinedValues({
-      ...payload,
-      created_at: now,
-    });
-
-  const completeResult = await supabase
-    .from(REFERRAL_TABLE)
-    .insert(completePayload)
-    .select("*")
-    .single();
-
-  if (!completeResult.error && completeResult.data) {
-    return {
-      referral:
-        completeResult.data as ReferralRecord,
-      updateMode: "complete",
-    };
-  }
-
-  console.warn(
-    "Complete insert failed for " +
-      payload.referral_code +
-      ". Trying compatible inbox fields.",
-    completeResult.error?.message
-  );
-
-  const compatiblePayload =
-    buildCompatiblePayload(payload);
-
-  compatiblePayload.created_at = now;
-
-  const compatibleResult = await supabase
-    .from(REFERRAL_TABLE)
-    .insert(compatiblePayload)
-    .select("*")
-    .single();
-
-  if (
-    compatibleResult.error ||
-    !compatibleResult.data
-  ) {
-    throw new Error(
-      "CareScriber referral insert failed: " +
-      (
-        compatibleResult.error?.message ||
-        completeResult.error?.message ||
-        "Unknown Supabase error."
-      )
-    );
-  }
-
-  return {
-    referral:
-      compatibleResult.data as ReferralRecord,
-    updateMode: "compatible",
-  };
-}
-
-async function releaseReferral(
-  payload: ReferralRecord
-): Promise<ReleaseResult> {
-  const referralCode =
-    normaliseReferralCode(payload.referral_code);
-
-  const existingReferral =
-    await findExistingReferral(referralCode);
-
-  if (existingReferral) {
-    const result = await updateExistingReferral(
-      existingReferral,
-      payload
-    );
-
-    return {
-      referral: result.referral,
-      created: false,
-      updateMode: result.updateMode,
-    };
-  }
-
-  const result = await insertNewReferral(payload);
-
-  return {
-    referral: result.referral,
-    created: true,
-    updateMode: result.updateMode,
-  };
-}
-
-// ==========================================
-// NEW CALGPT REFERRAL RECEIVER
+// CALGPT REFERRAL RECEIVER
 // ==========================================
 
 async function receiveCalGPT(
-  body: SymptomAIReferralBody,
+  body: Body,
   referralCode: string
 ) {
-  const respond = (
-    error: string,
-    status: number
-  ) =>
-    NextResponse.json(
-      {
-        success: false,
-        received: true,
-        released: false,
-        error,
-      },
-      { status }
-    );
-
   const source = cleanString(
     body.source,
     100
@@ -803,21 +240,23 @@ async function receiveCalGPT(
       referralCode
     )
   ) {
-    return respond(
-      "Invalid CalGPT source or referral reference.",
-      400
+    return fail(
+      "Invalid CalGPT referral reference."
     );
   }
 
-  // ==========================================
-  // TEST / LIVE RECEIVER VALIDATION
-  // ==========================================
+  // ========================================
+  // TEST AND LIVE MODE
+  // ========================================
 
   const mode =
     process.env.CALGPT_RECEIVER_MODE;
 
-  if (mode !== "live" && mode !== "test") {
-    return respond(
+  if (
+    mode !== "live" &&
+    mode !== "test"
+  ) {
+    return fail(
       "CalGPT receiver mode is not configured.",
       503
     );
@@ -827,15 +266,15 @@ async function receiveCalGPT(
     typeof body.test !== "boolean" ||
     body.test !== (mode === "test")
   ) {
-    return respond(
-      "CalGPT payment mode does not match this receiver.",
+    return fail(
+      "CalGPT payment mode mismatch.",
       409
     );
   }
 
-  // ==========================================
+  // ========================================
   // PATIENT CONSENT
-  // ==========================================
+  // ========================================
 
   const token = firstString(
     body,
@@ -858,18 +297,17 @@ async function receiveCalGPT(
     !token ||
     !/^\d{6}$/.test(token) ||
     !consentAt ||
-    !Number.isFinite(Date.parse(consentAt)) ||
+    !isValidDate(consentAt) ||
     consentVersion !== "gp-referral-v1"
   ) {
-    return respond(
-      "Valid CalGPT patient consent is required.",
-      400
+    return fail(
+      "Valid CalGPT patient consent is required."
     );
   }
 
-  // ==========================================
-  // R250 PAYMENT VALIDATION
-  // ==========================================
+  // ========================================
+  // CONSULTATION FEE AND STATUS
+  // ========================================
 
   const fee =
     body.consultationFee ??
@@ -880,6 +318,24 @@ async function receiveCalGPT(
     10
   )?.toUpperCase();
 
+  const paymentStatus = firstString(
+    body,
+    ["paymentStatus", "payment_status"],
+    50
+  )?.toLowerCase();
+
+  const queueStatus = firstString(
+    body,
+    ["queueStatus", "queue_status"],
+    50
+  )?.toLowerCase();
+
+  const referralStatus = firstString(
+    body,
+    ["referralStatus", "referral_status"],
+    50
+  )?.toLowerCase();
+
   if (
     (
       typeof fee !== "number" &&
@@ -887,27 +343,18 @@ async function receiveCalGPT(
     ) ||
     Number(fee) !== 250 ||
     currency !== "ZAR" ||
-    firstString(
-      body,
-      ["paymentStatus", "payment_status"],
-      50
-    )?.toLowerCase() !== "paid" ||
-    firstString(
-      body,
-      ["queueStatus", "queue_status"],
-      50
-    )?.toLowerCase() !== "waiting" ||
-    firstString(
-      body,
-      ["referralStatus", "referral_status"],
-      50
-    )?.toLowerCase() !== "ready_for_doctor"
+    paymentStatus !== "paid" ||
+    queueStatus !== "waiting" ||
+    referralStatus !== "ready_for_doctor"
   ) {
-    return respond(
-      "Invalid CalGPT payment amount, currency or state.",
-      400
+    return fail(
+      "Invalid CalGPT fee, currency or status."
     );
   }
+
+  // ========================================
+  // STRIPE SESSION REFERENCES
+  // ========================================
 
   const sessionId = firstString(
     body,
@@ -930,6 +377,78 @@ async function receiveCalGPT(
     50
   );
 
+  // ========================================
+  // COUPON AND DISCOUNT SUPPORT
+  // ========================================
+
+  const amountPaidMinor =
+    body.amountPaidMinor ??
+    body.amount_paid_minor;
+
+  const discountMinor =
+    body.discountMinor ??
+    body.discount_minor;
+
+  const settlementType = firstString(
+    body,
+    [
+      "settlementType",
+      "settlement_type",
+    ],
+    50
+  );
+
+  const promotionCodeId = firstString(
+    body,
+    [
+      "stripePromotionCodeId",
+      "stripe_promotion_code_id",
+    ],
+    255
+  );
+
+  if (
+    typeof amountPaidMinor !== "number" ||
+    typeof discountMinor !== "number" ||
+    !Number.isInteger(amountPaidMinor) ||
+    !Number.isInteger(discountMinor) ||
+    amountPaidMinor < 0 ||
+    discountMinor < 0 ||
+    amountPaidMinor + discountMinor !== 25000
+  ) {
+    return fail(
+      "Invalid CalGPT payment or discount amount."
+    );
+  }
+
+  // Fully discounted consultation:
+  // R250 consultation fee
+  // R250 discount
+  // R0 collected
+  // No Stripe payment intent
+
+  const fullDiscount =
+    settlementType === "full_discount" &&
+    amountPaidMinor === 0 &&
+    discountMinor === 25000 &&
+    intentId === null &&
+    Boolean(
+      promotionCodeId?.startsWith("promo_")
+    );
+
+  // Normal or partially discounted payment
+
+  const normalPayment =
+    settlementType === "card_payment" &&
+    amountPaidMinor > 0 &&
+    Boolean(intentId?.startsWith("pi_")) &&
+    (
+      discountMinor === 0 ||
+      Boolean(
+        promotionCodeId?.startsWith("promo_")
+      )
+    );
+
   if (
     !sessionId ||
     !sessionId.startsWith(
@@ -937,31 +456,36 @@ async function receiveCalGPT(
         ? "cs_live_"
         : "cs_test_"
     ) ||
-    !intentId ||
-    !intentId.startsWith("pi_") ||
     !paidAt ||
-    !Number.isFinite(Date.parse(paidAt)) ||
-    Date.parse(consentAt) > Date.parse(paidAt)
+    !isValidDate(paidAt) ||
+    Date.parse(consentAt) >
+      Date.parse(paidAt) ||
+    (!fullDiscount && !normalPayment)
   ) {
-    return respond(
-      "Invalid CalGPT Stripe payment reference or date.",
-      400
+    return fail(
+      "Invalid CalGPT Stripe settlement."
     );
   }
 
-  // ==========================================
-  // CALGPT PATIENT DETAILS
-  // ==========================================
+  // ========================================
+  // PATIENT DEMOGRAPHICS
+  // ========================================
 
   const firstName = firstString(
     body,
-    ["patientFirstName", "patient_first_name"],
+    [
+      "patientFirstName",
+      "patient_first_name",
+    ],
     100
   );
 
   const surname = firstString(
     body,
-    ["patientSurname", "patient_surname"],
+    [
+      "patientSurname",
+      "patient_surname",
+    ],
     100
   );
 
@@ -977,7 +501,11 @@ async function receiveCalGPT(
 
   const email = firstString(
     body,
-    ["patientEmail", "patient_email", "email"],
+    [
+      "patientEmail",
+      "patient_email",
+      "email",
+    ],
     200
   );
 
@@ -994,7 +522,11 @@ async function receiveCalGPT(
 
   const dob = firstString(
     body,
-    ["dateOfBirth", "date_of_birth", "dob"],
+    [
+      "dateOfBirth",
+      "date_of_birth",
+      "dob",
+    ],
     30
   );
 
@@ -1021,11 +553,12 @@ async function receiveCalGPT(
     !isValidDate(dob) ||
     !reason
   ) {
-    return respond(
-      "Incomplete CalGPT patient details.",
-      400
+    return fail(
+      "Incomplete CalGPT patient details."
     );
   }
+
+  const now = new Date().toISOString();
 
   const snapshot = {
     first_name: firstName,
@@ -1040,15 +573,13 @@ async function receiveCalGPT(
     source: "calgpt",
   };
 
-  // ==========================================
-  // BUILD CALGPT REFERRAL
-  // ==========================================
-
-  // Do not use a CalGPT UUID as a CareScriber
-  // patient ID. Patient matching occurs later.
+  // ========================================
+  // BUILD CALGPT INBOX REFERRAL
+  // ========================================
 
   const payload = {
     referral_code: referralCode,
+
     source: "calgpt",
 
     consent_token: token,
@@ -1057,6 +588,7 @@ async function receiveCalGPT(
     consent_version: consentVersion,
 
     patient_id: null,
+
     patient_name: name,
     patient_first_name: firstName,
     patient_surname: surname,
@@ -1069,6 +601,7 @@ async function receiveCalGPT(
     patient_snapshot: snapshot,
 
     consultation_reason: reason,
+
     consultation_fee: 250,
     currency: "ZAR",
 
@@ -1077,89 +610,147 @@ async function receiveCalGPT(
     referral_status: "ready_for_doctor",
 
     stripe_checkout_session_id: sessionId,
+
     stripe_payment_intent_id: intentId,
+
+    amount_paid_minor: amountPaidMinor,
+
+    discount_minor: discountMinor,
+
+    settlement_type: settlementType,
+
+    stripe_promotion_code_id:
+      promotionCodeId,
 
     paid_at: paidAt,
 
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    created_at: now,
+    updated_at: now,
   };
 
   const db = getSupabaseAdmin();
 
-  // ==========================================
-  // CONFIRM SAVED PAYMENT AND CONSENT
-  // ==========================================
+  // ========================================
+  // DUPLICATE REFERRAL PROTECTION
+  // ========================================
 
-  const acknowledge = (
+  const fields = [
+    "id",
+    "referral_code",
+    "source",
+    "consent_token",
+    "consent_given",
+    "consent_at",
+    "consent_version",
+    "stripe_checkout_session_id",
+    "stripe_payment_intent_id",
+    "consultation_fee",
+    "currency",
+    "payment_status",
+    "queue_status",
+    "referral_status",
+    "amount_paid_minor",
+    "discount_minor",
+    "settlement_type",
+    "stripe_promotion_code_id",
+  ].join(",");
+
+  function acknowledge(
     row: ReferralRecord,
     created: boolean
-  ) => {
+  ) {
     if (
       !row.id ||
       row.source !== "calgpt" ||
       row.payment_status !== "paid" ||
       row.consent_given !== true ||
       row.consent_token !== token ||
-      row.consent_version !== consentVersion ||
+      row.consent_version !==
+        consentVersion ||
       typeof row.consent_at !== "string" ||
       Date.parse(row.consent_at) !==
-        Date.parse(consentAt) ||
+        Date.parse(consentAt!) ||
       row.stripe_checkout_session_id !==
         sessionId ||
       row.stripe_payment_intent_id !==
         intentId ||
       Number(row.consultation_fee) !== 250 ||
-      row.currency !== "ZAR"
+      row.currency !== "ZAR" ||
+      row.amount_paid_minor !==
+        amountPaidMinor ||
+      row.discount_minor !==
+        discountMinor ||
+      row.settlement_type !==
+        settlementType ||
+      row.stripe_promotion_code_id !==
+        promotionCodeId
     ) {
-      return respond(
-        "Existing CalGPT referral does not match payment and consent. Reconcile before retrying.",
+      return fail(
+        "Existing referral payment or consent mismatch. Reconciliation required.",
         409
       );
     }
 
-    return NextResponse.json(
+    return respond(
       {
         success: true,
         received: true,
         released: true,
+
         created,
+
         updateMode: "complete",
+
         referralCode,
         referralId: row.id,
-        paymentStatus: row.payment_status,
-        queueStatus: row.queue_status,
-        referralStatus: row.referral_status,
+
+        paymentStatus:
+          row.payment_status,
+
+        queueStatus:
+          row.queue_status,
+
+        referralStatus:
+          row.referral_status,
+
+        consultationFee: 250,
+
+        amountPaid:
+          amountPaidMinor as number / 100,
+
+        discount:
+          discountMinor as number / 100,
+
+        settlementType,
+
+        message: created
+          ? "CalGPT consultation released to CareScriber inbox."
+          : "CalGPT consultation already received.",
       },
-      {
-        status: created ? 201 : 200,
-        headers: {
-          "Cache-Control": "no-store",
-        },
-      }
+      created ? 201 : 200
     );
-  };
+  }
 
-  // ==========================================
-  // DUPLICATE REFERRAL PROTECTION
-  // ==========================================
-
-  const fields =
-    "id,referral_code,source,consent_token,consent_given,consent_at,consent_version,stripe_checkout_session_id,stripe_payment_intent_id,consultation_fee,currency,payment_status,queue_status,referral_status";
+  // ========================================
+  // CHECK EXISTING REFERRAL
+  // ========================================
 
   const existing = await db
     .from(REFERRAL_TABLE)
     .select(fields)
-    .ilike("referral_code", referralCode)
+    .ilike(
+      "referral_code",
+      referralCode
+    )
     .maybeSingle();
 
   if (existing.error) {
     console.error(
-      "[CalGPT receiver] lookup failed",
+      "[CalGPT] Lookup failed",
       existing.error.code
     );
 
-    return respond(
+    return fail(
       "CalGPT referral lookup failed.",
       503
     );
@@ -1167,14 +758,14 @@ async function receiveCalGPT(
 
   if (existing.data) {
     return acknowledge(
-      existing.data as ReferralRecord,
+      existing.data as unknown as ReferralRecord,
       false
     );
   }
 
-  // ==========================================
-  // INSERT PAID CALGPT REFERRAL
-  // ==========================================
+  // ========================================
+  // INSERT INTO DOCTOR INBOX
+  // ========================================
 
   const inserted = await db
     .from(REFERRAL_TABLE)
@@ -1182,45 +773,523 @@ async function receiveCalGPT(
     .select(fields)
     .single();
 
+  // Handle concurrent webhook retries
+
   if (inserted.error?.code === "23505") {
     const retry = await db
       .from(REFERRAL_TABLE)
       .select(fields)
-      .ilike("referral_code", referralCode)
+      .ilike(
+        "referral_code",
+        referralCode
+      )
       .maybeSingle();
 
-    if (!retry.error && retry.data) {
+    if (
+      !retry.error &&
+      retry.data
+    ) {
       return acknowledge(
-        retry.data as ReferralRecord,
+        retry.data as unknown as ReferralRecord,
         false
       );
     }
 
-    console.error(
-      "[CalGPT receiver] conflicting referral or payment reference"
-    );
-
-    return respond(
-      "Conflicting CalGPT referral or Stripe payment reference.",
+    return fail(
+      "Conflicting referral or payment reference.",
       409
     );
   }
 
-  if (inserted.error || !inserted.data) {
+  if (
+    inserted.error ||
+    !inserted.data
+  ) {
     console.error(
-      "[CalGPT receiver] insert failed",
+      "[CalGPT] Insert failed",
       inserted.error?.code
     );
 
-    return respond(
-      "CalGPT referral could not be stored. Check receiver database configuration.",
+    return fail(
+      "CalGPT referral could not be stored.",
       503
     );
   }
 
   return acknowledge(
-    inserted.data as ReferralRecord,
+    inserted.data as unknown as ReferralRecord,
     true
+  );
+}
+
+// ==========================================
+// EXISTING SYMPTOMAI REFERRAL PAYLOAD
+// ==========================================
+
+function buildSymptomAIPayload(
+  body: Body,
+  referralCode: string
+): ReferralRecord {
+  const now = new Date().toISOString();
+
+  const firstName = firstString(
+    body,
+    [
+      "patientFirstName",
+      "patient_first_name",
+    ],
+    100
+  );
+
+  const surname = firstString(
+    body,
+    [
+      "patientSurname",
+      "patient_surname",
+    ],
+    100
+  );
+
+  const patientName =
+    firstString(
+      body,
+      ["patientName", "patient_name"],
+      200
+    ) ||
+    [firstName, surname]
+      .filter(Boolean)
+      .join(" ") ||
+    "SymptomAI Patient";
+
+  return {
+    referral_code: referralCode,
+
+    consent_token: firstString(
+      body,
+      ["consentToken", "consent_token"],
+      100
+    ),
+
+    patient_first_name: firstName,
+    patient_surname: surname,
+    patient_name: patientName,
+
+    patient_id: firstString(
+      body,
+      [
+        "patientId",
+        "patient_id",
+        "nationalId",
+        "national_id",
+      ],
+      200
+    ),
+
+    national_id: firstString(
+      body,
+      [
+        "nationalId",
+        "national_id",
+        "patientId",
+        "patient_id",
+      ],
+      200
+    ),
+
+    date_of_birth: firstString(
+      body,
+      [
+        "dateOfBirth",
+        "date_of_birth",
+        "dob",
+      ],
+      30
+    ),
+
+    gender: firstString(
+      body,
+      ["gender"],
+      50
+    ),
+
+    email: firstString(
+      body,
+      [
+        "patientEmail",
+        "patient_email",
+        "email",
+      ],
+      200
+    ),
+
+    mobile: firstString(
+      body,
+      [
+        "patientMobile",
+        "patient_mobile",
+        "mobile",
+        "phone",
+      ],
+      50
+    ),
+
+    consultation_reason: firstString(
+      body,
+      [
+        "consultationReason",
+        "consultation_reason",
+      ],
+      1000
+    ),
+
+    payment_status: "paid",
+    queue_status: "waiting",
+    referral_status: "ready_for_doctor",
+
+    consultation_fee: parseAmount(
+      body.consultationFee ??
+      body.consultation_fee
+    ),
+
+    currency: (
+      firstString(
+        body,
+        ["currency"],
+        10
+      ) || "ZAR"
+    ).toUpperCase(),
+
+    stripe_checkout_session_id:
+      firstString(
+        body,
+        [
+          "stripeSessionId",
+          "stripe_session_id",
+        ],
+        255
+      ),
+
+    stripe_payment_intent_id:
+      firstString(
+        body,
+        [
+          "stripePaymentIntentId",
+          "stripe_payment_intent_id",
+        ],
+        255
+      ),
+
+    paid_at:
+      firstString(
+        body,
+        ["paidAt", "paid_at"],
+        50
+      ) || now,
+
+    source:
+      firstString(
+        body,
+        ["source"],
+        100
+      ) || "symptomai",
+
+    updated_at: now,
+  };
+}
+
+// ==========================================
+// SYMPTOMAI COMPATIBILITY PAYLOAD
+// ==========================================
+
+function buildCompatiblePayload(
+  payload: ReferralRecord
+) {
+  return {
+    referral_code:
+      payload.referral_code,
+
+    consent_token:
+      payload.consent_token,
+
+    patient_name:
+      payload.patient_name,
+
+    patient_id:
+      payload.patient_id,
+
+    email: payload.email,
+    mobile: payload.mobile,
+
+    consultation_reason:
+      payload.consultation_reason,
+
+    payment_status: "paid",
+    queue_status: "waiting",
+    referral_status: "ready_for_doctor",
+
+    updated_at: payload.updated_at,
+  };
+}
+
+// ==========================================
+// EXISTING SYMPTOMAI WORKFLOW
+// ==========================================
+
+async function receiveSymptomAI(
+  body: Body,
+  referralCode: string
+) {
+  const paymentStatus =
+    normalisePaymentStatus(
+      firstString(
+        body,
+        [
+          "paymentStatus",
+          "payment_status",
+        ],
+        50
+      )
+    );
+
+  if (paymentStatus !== "paid") {
+    return fail(
+      "Only paid SymptomAI referrals may be released."
+    );
+  }
+
+  const payload =
+    buildSymptomAIPayload(
+      body,
+      referralCode
+    );
+
+  if (
+    !payload.consent_token ||
+    !payload.consultation_reason
+  ) {
+    return fail(
+      "Consent token and consultation reason are required."
+    );
+  }
+
+  if (
+    !isValidEmail(payload.email) ||
+    !isValidDate(payload.date_of_birth) ||
+    !isValidDate(payload.paid_at)
+  ) {
+    return fail(
+      "Invalid patient email or date."
+    );
+  }
+
+  const db = getSupabaseAdmin();
+
+  const existing = await db
+    .from(REFERRAL_TABLE)
+    .select("*")
+    .ilike(
+      "referral_code",
+      referralCode
+    )
+    .order("created_at", {
+      ascending: false,
+    })
+    .limit(1);
+
+  if (existing.error) {
+    return fail(
+      "SymptomAI referral lookup failed.",
+      503
+    );
+  }
+
+  const current = existing.data?.[0];
+
+  let result: ReferralRecord | null = null;
+
+  let updateMode:
+    "complete" | "compatible" =
+      "complete";
+
+  let created = false;
+
+  // ========================================
+  // UPDATE EXISTING REFERRAL
+  // ========================================
+
+  if (current?.id) {
+    if (
+      current.source === "calgpt"
+    ) {
+      return fail(
+        "Referral source mismatch.",
+        409
+      );
+    }
+
+    // Do not reset an accepted or completed
+    // consultation to the waiting queue.
+
+    if (
+      current.payment_status === "paid" &&
+      (
+        current.queue_status !== "waiting" ||
+        current.referral_status !==
+          "ready_for_doctor"
+      )
+    ) {
+      return respond({
+        success: true,
+        received: true,
+        released: true,
+        created: false,
+        referralCode,
+        referralId: current.id,
+        paymentStatus:
+          current.payment_status,
+        queueStatus:
+          current.queue_status,
+        referralStatus:
+          current.referral_status,
+      });
+    }
+
+    const complete = await db
+      .from(REFERRAL_TABLE)
+      .update(payload)
+      .eq("id", current.id)
+      .select("*")
+      .single();
+
+    if (
+      !complete.error &&
+      complete.data
+    ) {
+      result = complete.data;
+    } else {
+      updateMode = "compatible";
+
+      const compatible = await db
+        .from(REFERRAL_TABLE)
+        .update(
+          buildCompatiblePayload(payload)
+        )
+        .eq("id", current.id)
+        .select("*")
+        .single();
+
+      if (
+        compatible.error ||
+        !compatible.data
+      ) {
+        return fail(
+          "SymptomAI referral update failed.",
+          503
+        );
+      }
+
+      result = compatible.data;
+    }
+  } else {
+    // ======================================
+    // INSERT NEW SYMPTOMAI REFERRAL
+    // ======================================
+
+    created = true;
+
+    const now =
+      new Date().toISOString();
+
+    const complete = await db
+      .from(REFERRAL_TABLE)
+      .insert({
+        ...payload,
+        created_at: now,
+      })
+      .select("*")
+      .single();
+
+    if (
+      !complete.error &&
+      complete.data
+    ) {
+      result = complete.data;
+    } else {
+      if (
+        complete.error?.code === "23505"
+      ) {
+        return fail(
+          "Referral already exists. Retry request.",
+          409
+        );
+      }
+
+      updateMode = "compatible";
+
+      const compatible = await db
+        .from(REFERRAL_TABLE)
+        .insert({
+          ...buildCompatiblePayload(
+            payload
+          ),
+          created_at: now,
+        })
+        .select("*")
+        .single();
+
+      if (
+        compatible.error ||
+        !compatible.data
+      ) {
+        return fail(
+          "SymptomAI referral insert failed.",
+          503
+        );
+      }
+
+      result = compatible.data;
+    }
+  }
+
+  if (!result?.id) {
+    return fail(
+      "Referral could not be confirmed.",
+      503
+    );
+  }
+
+  return respond(
+    {
+      success: true,
+      received: true,
+      released: true,
+
+      created,
+      updateMode,
+
+      referralCode:
+        result.referral_code ||
+        referralCode,
+
+      referralId: result.id,
+
+      paymentStatus:
+        result.payment_status ||
+        "paid",
+
+      queueStatus:
+        result.queue_status ||
+        "waiting",
+
+      referralStatus:
+        result.referral_status ||
+        "ready_for_doctor",
+
+      message: created
+        ? "Paid SymptomAI referral released to doctor inbox."
+        : "SymptomAI referral updated.",
+    },
+    created ? 201 : 200
   );
 }
 
@@ -1229,94 +1298,107 @@ async function receiveCalGPT(
 // ==========================================
 
 export async function GET() {
-  return NextResponse.json(
-    {
-      ok: true,
+  return respond({
+    ok: true,
 
-      service:
-        "CareScriber SymptomAI referral receiver",
+    service:
+      "CareScriber referral receiver",
 
-      configured: {
-        supabaseUrl: Boolean(supabaseUrl),
+    version: "2.1.0",
 
-        supabaseServiceRoleKey:
-          Boolean(supabaseServiceRoleKey),
+    endpoint:
+      "/api/symptomai-referral",
 
-        careScriberApiSecret:
-          Boolean(careScriberApiSecret),
-      },
+    table: REFERRAL_TABLE,
 
-      table: REFERRAL_TABLE,
+    configured: {
+      supabaseUrl: Boolean(
+        process.env.NEXT_PUBLIC_SUPABASE_URL
+      ),
 
-      endpoint: "/api/symptomai-referral",
+      supabaseServiceRoleKey: Boolean(
+        process.env.SUPABASE_SERVICE_ROLE_KEY
+      ),
 
-      acceptedMethod: "POST",
-
-      requiredStatuses: {
-        paymentStatus: "paid",
-        queueStatus: "waiting",
-        referralStatus: "ready_for_doctor",
-      },
+      careScriberApiSecret: Boolean(
+        process.env.CARESCRIBER_API_SECRET
+      ),
     },
-    {
-      headers: {
-        "Cache-Control":
-          "no-store, no-cache, must-revalidate",
-      },
-    }
-  );
+
+    calgpt: {
+      receiverMode:
+        process.env.CALGPT_RECEIVER_MODE ||
+        "not_configured",
+
+      consultationFee: 250,
+
+      currency: "ZAR",
+
+      supportedSettlements: [
+        "card_payment",
+        "full_discount",
+      ],
+
+      couponSupport: true,
+
+      partialDiscountSupport: true,
+
+      fullDiscountSupport: true,
+    },
+
+    supportedSources: [
+      "symptomai",
+      "calgpt",
+    ],
+
+    acceptedMethod: "POST",
+
+    requiredStatuses: {
+      paymentStatus: "paid",
+      queueStatus: "waiting",
+      referralStatus: "ready_for_doctor",
+    },
+  });
 }
 
 // ==========================================
-// POST — RECEIVE PAID REFERRALS
+// POST — RECEIVE REFERRALS
 // ==========================================
 
-export async function POST(req: NextRequest) {
+export async function POST(
+  req: NextRequest
+) {
   try {
-    if (!supabaseUrl || !supabaseServiceRoleKey) {
-      return NextResponse.json(
-        {
-          success: false,
-          received: false,
-          released: false,
-          error:
-            "CareScriber Supabase server environment variables are missing.",
-        },
-        { status: 500 }
-      );
-    }
-
     const authentication =
       validateApiSecret(req);
 
     if (!authentication.valid) {
-      return NextResponse.json(
-        {
-          success: false,
-          received: false,
-          released: false,
-          error: authentication.error,
-        },
-        {
-          status: authentication.status,
-        }
+      return fail(
+        authentication.error ||
+          "Authentication failed.",
+        authentication.status
       );
     }
 
-    let body: SymptomAIReferralBody;
+    let body: Body;
 
     try {
-      body =
-        (await req.json()) as SymptomAIReferralBody;
+      const parsed = await req.json();
+
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed)
+      ) {
+        return fail(
+          "Invalid JSON request body."
+        );
+      }
+
+      body = parsed as Body;
     } catch {
-      return NextResponse.json(
-        {
-          success: false,
-          received: false,
-          released: false,
-          error: "A valid JSON request body is required.",
-        },
-        { status: 400 }
+      return fail(
+        "A valid JSON request body is required."
       );
     }
 
@@ -1327,190 +1409,46 @@ export async function POST(req: NextRequest) {
       );
 
     if (!referralCode) {
-      return NextResponse.json(
-        {
-          success: false,
-          received: false,
-          released: false,
-          error: "Referral code is required.",
-        },
-        { status: 400 }
+      return fail(
+        "Referral code is required."
       );
     }
 
-    // ==========================================
-    // CALGPT REFERRAL ROUTING
-    // ==========================================
+    const source = cleanString(
+      body.source,
+      100
+    )?.toLowerCase();
+
+    // ======================================
+    // CALGPT ROUTING
+    // ======================================
 
     if (
-      cleanString(
-        body.source,
-        100
-      )?.toLowerCase() === "calgpt" ||
+      source === "calgpt" ||
       referralCode.startsWith("CG-")
     ) {
-      try {
-        return await receiveCalGPT(
-          body,
-          referralCode
-        );
-      } catch {
-        console.error(
-          "[CalGPT receiver] unexpected failure"
-        );
-
-        return NextResponse.json(
-          {
-            success: false,
-            received: true,
-            released: false,
-            error: "CalGPT referral processing failed.",
-          },
-          { status: 503 }
-        );
-      }
-    }
-
-    // ==========================================
-    // EXISTING SYMPTOMAI WORKFLOW
-    // ==========================================
-
-    const suppliedPaymentStatus =
-      normalisePaymentStatus(
-        firstString(
-          body,
-          [
-            "paymentStatus",
-            "payment_status",
-          ],
-          50
-        )
-      );
-
-    if (suppliedPaymentStatus !== "paid") {
-      return NextResponse.json(
-        {
-          success: false,
-          received: true,
-          released: false,
-          error:
-            "Only paid SymptomAI referrals may be released to the doctor inbox.",
-
-          referralCode,
-
-          paymentStatus:
-            suppliedPaymentStatus || "missing",
-        },
-        { status: 400 }
+      return await receiveCalGPT(
+        body,
+        referralCode
       );
     }
 
-    const payload =
-      buildReferralPayload(body);
+    // ======================================
+    // EXISTING SYMPTOMAI ROUTING
+    // ======================================
 
-    const validationError =
-      validateReferralPayload(payload);
-
-    if (validationError) {
-      return NextResponse.json(
-        {
-          success: false,
-          received: true,
-          released: false,
-          referralCode,
-          error: validationError,
-        },
-        { status: 400 }
-      );
-    }
-
-    console.log(
-      "CareScriber received paid SymptomAI referral:",
-      {
-        referralCode: payload.referral_code,
-        patientName: payload.patient_name,
-        paymentStatus: payload.payment_status,
-        queueStatus: payload.queue_status,
-        referralStatus: payload.referral_status,
-        stripeSessionId:
-          payload.stripe_checkout_session_id,
-      }
+    return await receiveSymptomAI(
+      body,
+      referralCode
     );
-
-    const result =
-      await releaseReferral(payload);
-
-    console.log(
-      result.created
-        ? "CareScriber created referral " + referralCode
-        : "CareScriber updated referral " + referralCode,
-      {
-        updateMode: result.updateMode,
-        referralId: result.referral.id,
-      }
-    );
-
-    return NextResponse.json(
-      {
-        success: true,
-        received: true,
-        released: true,
-
-        created: result.created,
-        updateMode: result.updateMode,
-
-        referralCode:
-          result.referral.referral_code ||
-          referralCode,
-
-        referralId:
-          result.referral.id || null,
-
-        paymentStatus:
-          result.referral.payment_status ||
-          "paid",
-
-        queueStatus:
-          result.referral.queue_status ||
-          "waiting",
-
-        referralStatus:
-          result.referral.referral_status ||
-          "ready_for_doctor",
-
-        message: result.created
-          ? "Paid SymptomAI referral created and released to the CareScriber doctor inbox."
-          : "Paid SymptomAI referral updated and released to the CareScriber doctor inbox.",
-      },
-      {
-        status: result.created ? 201 : 200,
-
-        headers: {
-          "Cache-Control":
-            "no-store, no-cache, must-revalidate",
-        },
-      }
-    );
-
-  } catch (error: unknown) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : "CareScriber could not receive the SymptomAI referral.";
-
+  } catch {
     console.error(
-      "CareScriber SymptomAI referral error:",
-      error
+      "[CareScriber] Referral processing failed."
     );
 
-    return NextResponse.json(
-      {
-        success: false,
-        received: false,
-        released: false,
-        error: message,
-      },
-      { status: 500 }
+    return fail(
+      "CareScriber referral processing failed. Retry required.",
+      503
     );
   }
 }
