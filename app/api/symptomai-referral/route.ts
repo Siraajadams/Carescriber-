@@ -19,9 +19,7 @@ function getSupabaseAdmin() {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
   if (!url || !key) {
-    throw new Error(
-      "CareScriber Supabase configuration missing."
-    );
+    throw new Error("CareScriber Supabase configuration missing.");
   }
 
   return createClient(url, key, {
@@ -84,10 +82,7 @@ function firstString(
   maxLength = 500
 ): string | null {
   for (const key of keys) {
-    const value = cleanString(
-      body[key],
-      maxLength
-    );
+    const value = cleanString(body[key], maxLength);
 
     if (value) return value;
   }
@@ -95,17 +90,13 @@ function firstString(
   return null;
 }
 
-function normaliseReferralCode(
-  value: unknown
-): string {
+function normaliseReferralCode(value: unknown): string {
   return String(value || "")
     .trim()
     .toUpperCase();
 }
 
-function normalisePaymentStatus(
-  value: unknown
-): string {
+function normalisePaymentStatus(value: unknown): string {
   const status = String(value || "")
     .trim()
     .toLowerCase();
@@ -125,18 +116,14 @@ function normalisePaymentStatus(
   return status;
 }
 
-function isValidEmail(
-  value: string | null
-): boolean {
+function isValidEmail(value: string | null): boolean {
   return (
     !value ||
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
   );
 }
 
-function isValidDate(
-  value: string | null
-): boolean {
+function isValidDate(value: string | null): boolean {
   return (
     !value ||
     Number.isFinite(Date.parse(value))
@@ -150,10 +137,7 @@ function parseAmount(value: unknown): number {
   ) {
     const amount = Number(value);
 
-    if (
-      Number.isFinite(amount) &&
-      amount >= 0
-    ) {
+    if (Number.isFinite(amount) && amount >= 0) {
       return amount;
     }
   }
@@ -163,6 +147,7 @@ function parseAmount(value: unknown): number {
 
 // ==========================================
 // API AUTHENTICATION
+// SEPARATE CALGPT AND SYMPTOMAI SECRETS
 // ==========================================
 
 function validateApiSecret(
@@ -170,28 +155,30 @@ function validateApiSecret(
 ): {
   valid: boolean;
   status: number;
+  scope?: "calgpt" | "legacy";
   error?: string;
 } {
-  const expected =
+  const legacySecret =
     process.env.CARESCRIBER_API_SECRET?.trim();
 
-  if (!expected) {
+  const calgptSecret =
+    process.env.CALGPT_REFERRAL_API_SECRET?.trim();
+
+  if (!legacySecret && !calgptSecret) {
     return {
       valid: false,
       status: 503,
-      error: "CareScriber API secret missing.",
+      error: "Referral API configuration missing.",
     };
   }
 
-  const authorization =
-    req.headers.get("authorization");
-
   const supplied =
-    authorization
+    req.headers
+      .get("authorization")
       ?.match(/^Bearer (.+)$/i)?.[1]
       ?.trim() ||
-    req.headers.get("x-api-key") ||
-    req.headers.get("x-carescriber-secret");
+    req.headers.get("x-api-key")?.trim() ||
+    req.headers.get("x-carescriber-secret")?.trim();
 
   if (!supplied) {
     return {
@@ -201,23 +188,41 @@ function validateApiSecret(
     };
   }
 
-  const a = Buffer.from(supplied);
-  const b = Buffer.from(expected);
+  function matches(expected: string | undefined): boolean {
+    if (!expected) return false;
 
-  if (
-    a.length !== b.length ||
-    !timingSafeEqual(a, b)
-  ) {
+    const a = Buffer.from(supplied!);
+    const b = Buffer.from(expected);
+
+    return (
+      a.length === b.length &&
+      timingSafeEqual(a, b)
+    );
+  }
+
+  // Preserve existing SymptomAI integrations.
+  // Identical secrets grant legacy access only.
+
+  if (matches(legacySecret)) {
     return {
-      valid: false,
-      status: 401,
-      error: "Invalid API authentication.",
+      valid: true,
+      status: 200,
+      scope: "legacy",
+    };
+  }
+
+  if (matches(calgptSecret)) {
+    return {
+      valid: true,
+      status: 200,
+      scope: "calgpt",
     };
   }
 
   return {
-    valid: true,
-    status: 200,
+    valid: false,
+    status: 401,
+    error: "Invalid API authentication.",
   };
 }
 
@@ -240,22 +245,14 @@ async function receiveCalGPT(
       referralCode
     )
   ) {
-    return fail(
-      "Invalid CalGPT referral reference."
-    );
+    return fail("Invalid CalGPT referral reference.");
   }
 
-  // ========================================
   // TEST AND LIVE MODE
-  // ========================================
 
-  const mode =
-    process.env.CALGPT_RECEIVER_MODE;
+  const mode = process.env.CALGPT_RECEIVER_MODE;
 
-  if (
-    mode !== "live" &&
-    mode !== "test"
-  ) {
+  if (mode !== "live" && mode !== "test") {
     return fail(
       "CalGPT receiver mode is not configured.",
       503
@@ -272,9 +269,7 @@ async function receiveCalGPT(
     );
   }
 
-  // ========================================
   // PATIENT CONSENT AND CAREGIVER BOOKING
-  // ========================================
 
   const token = firstString(
     body,
@@ -300,11 +295,15 @@ async function receiveCalGPT(
     !/^\d{6}$/.test(token) ||
     !consentAt ||
     !isValidDate(consentAt) ||
-    (!caregiver &&
-      consentVersion !== "gp-referral-v1") ||
-    (caregiver
-      ? body.consent_given !== null
-      : body.consent_given !== true)
+    (
+      !caregiver &&
+      consentVersion !== "gp-referral-v1"
+    ) ||
+    (
+      caregiver
+        ? body.consent_given !== null
+        : body.consent_given !== true
+    )
   ) {
     return fail(
       "Valid CalGPT booking or patient consent is required."
@@ -350,13 +349,9 @@ async function receiveCalGPT(
       );
     }
 
-    // Keep live caregiver referrals disabled until
-    // the GP inbox consent workflow is verified.
-
     if (
       mode === "live" &&
-      process.env.CALGPT_CAREGIVER_INBOX_VERIFIED !==
-        "true"
+      process.env.CALGPT_CAREGIVER_INBOX_VERIFIED !== "true"
     ) {
       return fail(
         "Caregiver inbox workflow is not yet enabled.",
@@ -365,9 +360,7 @@ async function receiveCalGPT(
     }
   }
 
-  // ========================================
   // CONSULTATION FEE AND STATUS
-  // ========================================
 
   const fee =
     body.consultationFee ??
@@ -412,9 +405,7 @@ async function receiveCalGPT(
     );
   }
 
-  // ========================================
   // STRIPE SESSION REFERENCES
-  // ========================================
 
   const sessionId = firstString(
     body,
@@ -541,9 +532,7 @@ async function receiveCalGPT(
     amountPaidMinor === 0 &&
     discountMinor === 25000 &&
     intentId === null &&
-    Boolean(
-      promotionCodeId?.startsWith("promo_")
-    );
+    Boolean(promotionCodeId?.startsWith("promo_"));
 
   // NORMAL PAYMENT OR PARTIAL DISCOUNT
 
@@ -570,9 +559,7 @@ async function receiveCalGPT(
   if (
     !sessionId ||
     !sessionId.startsWith(
-      mode === "live"
-        ? "cs_live_"
-        : "cs_test_"
+      mode === "live" ? "cs_live_" : "cs_test_"
     ) ||
     !paidAt ||
     !isValidDate(paidAt) ||
@@ -648,8 +635,10 @@ async function receiveCalGPT(
   if (
     !name ||
     (!caregiver && !email) ||
-    (caregiver &&
-      (email !== null || mobile !== null)) ||
+    (
+      caregiver &&
+      (email !== null || mobile !== null)
+    ) ||
     !isValidEmail(email) ||
     !dob ||
     !isValidDate(dob) ||
@@ -660,9 +649,7 @@ async function receiveCalGPT(
     );
   }
 
-  // ========================================
   // CAREGIVER BOOKING AGE VALIDATION
-  // ========================================
 
   if (caregiver) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
@@ -671,8 +658,9 @@ async function receiveCalGPT(
       );
     }
 
-    const birth =
-      new Date(dob + "T00:00:00.000Z");
+    const birth = new Date(
+      dob + "T00:00:00.000Z"
+    );
 
     const booked = new Date(consentAt);
 
@@ -723,21 +711,11 @@ async function receiveCalGPT(
     ...(caregiver
       ? {
           contact_role: "caregiver",
-
-          guardian_name:
-            caregiverName,
-
-          guardian_relationship:
-            caregiverRelationship,
-
-          guardian_email:
-            caregiverEmail,
-
+          guardian_name: caregiverName,
+          guardian_relationship: caregiverRelationship,
+          guardian_email: caregiverEmail,
           booking_authorisation_given: true,
-
-          booking_authorised_at:
-            bookingAuthorisedAt,
-
+          booking_authorised_at: bookingAuthorisedAt,
           clinical_consent_pending: true,
         }
       : {}),
@@ -792,23 +770,17 @@ async function receiveCalGPT(
 
     referral_status: "ready_for_doctor",
 
-    stripe_checkout_session_id:
-      sessionId,
+    stripe_checkout_session_id: sessionId,
 
-    stripe_payment_intent_id:
-      intentId,
+    stripe_payment_intent_id: intentId,
 
-    amount_paid_minor:
-      amountPaidMinor,
+    amount_paid_minor: amountPaidMinor,
 
-    discount_minor:
-      discountMinor,
+    discount_minor: discountMinor,
 
-    settlement_type:
-      storedSettlementType,
+    settlement_type: storedSettlementType,
 
-    stripe_promotion_code_id:
-      promotionCodeId,
+    stripe_promotion_code_id: promotionCodeId,
 
     paid_at: paidAt,
 
@@ -927,22 +899,17 @@ async function receiveCalGPT(
 
         referralId: row.id,
 
-        paymentStatus:
-          row.payment_status,
+        paymentStatus: row.payment_status,
 
-        queueStatus:
-          row.queue_status,
+        queueStatus: row.queue_status,
 
-        referralStatus:
-          row.referral_status,
+        referralStatus: row.referral_status,
 
         consultationFee: 250,
 
-        amountPaid:
-          (amountPaidMinor as number) / 100,
+        amountPaid: (amountPaidMinor as number) / 100,
 
-        discount:
-          (discountMinor as number) / 100,
+        discount: (discountMinor as number) / 100,
 
         settlementType,
 
@@ -954,9 +921,7 @@ async function receiveCalGPT(
     );
   }
 
-  // ========================================
   // CHECK EXISTING REFERRAL
-  // ========================================
 
   const existing = await db
     .from(REFERRAL_TABLE)
@@ -983,9 +948,7 @@ async function receiveCalGPT(
     );
   }
 
-  // ========================================
   // INSERT INTO DOCTOR INBOX
-  // ========================================
 
   const inserted = await db
     .from(REFERRAL_TABLE)
@@ -1059,9 +1022,7 @@ function buildSymptomAIPayload(
       ["patientName", "patient_name"],
       200
     ) ||
-    [firstName, surname]
-      .filter(Boolean)
-      .join(" ") ||
+    [firstName, surname].filter(Boolean).join(" ") ||
     "SymptomAI Patient";
 
   return {
@@ -1148,11 +1109,8 @@ function buildSymptomAIPayload(
     ),
 
     currency: (
-      firstString(
-        body,
-        ["currency"],
-        10
-      ) || "ZAR"
+      firstString(body, ["currency"], 10) ||
+      "ZAR"
     ).toUpperCase(),
 
     stripe_checkout_session_id: firstString(
@@ -1196,26 +1154,19 @@ function buildCompatiblePayload(
   payload: ReferralRecord
 ) {
   return {
-    referral_code:
-      payload.referral_code,
+    referral_code: payload.referral_code,
 
-    consent_token:
-      payload.consent_token,
+    consent_token: payload.consent_token,
 
-    patient_name:
-      payload.patient_name,
+    patient_name: payload.patient_name,
 
-    patient_id:
-      payload.patient_id,
+    patient_id: payload.patient_id,
 
-    email:
-      payload.email,
+    email: payload.email,
 
-    mobile:
-      payload.mobile,
+    mobile: payload.mobile,
 
-    consultation_reason:
-      payload.consultation_reason,
+    consultation_reason: payload.consultation_reason,
 
     payment_status: "paid",
 
@@ -1223,8 +1174,7 @@ function buildCompatiblePayload(
 
     referral_status: "ready_for_doctor",
 
-    updated_at:
-      payload.updated_at,
+    updated_at: payload.updated_at,
   };
 }
 
@@ -1236,14 +1186,13 @@ async function receiveSymptomAI(
   body: Body,
   referralCode: string
 ) {
-  const paymentStatus =
-    normalisePaymentStatus(
-      firstString(
-        body,
-        ["paymentStatus", "payment_status"],
-        50
-      )
-    );
+  const paymentStatus = normalisePaymentStatus(
+    firstString(
+      body,
+      ["paymentStatus", "payment_status"],
+      50
+    )
+  );
 
   if (paymentStatus !== "paid") {
     return fail(
@@ -1251,11 +1200,10 @@ async function receiveSymptomAI(
     );
   }
 
-  const payload =
-    buildSymptomAIPayload(
-      body,
-      referralCode
-    );
+  const payload = buildSymptomAIPayload(
+    body,
+    referralCode
+  );
 
   if (
     !payload.consent_token ||
@@ -1298,15 +1246,12 @@ async function receiveSymptomAI(
 
   let result: ReferralRecord | null = null;
 
-  let updateMode:
-    "complete" | "compatible" =
-      "complete";
+  let updateMode: "complete" | "compatible" =
+    "complete";
 
   let created = false;
 
-  // ========================================
   // UPDATE EXISTING REFERRAL
-  // ========================================
 
   if (current?.id) {
     if (current.source === "calgpt") {
@@ -1331,17 +1276,13 @@ async function receiveSymptomAI(
 
         referralCode,
 
-        referralId:
-          current.id,
+        referralId: current.id,
 
-        paymentStatus:
-          current.payment_status,
+        paymentStatus: current.payment_status,
 
-        queueStatus:
-          current.queue_status,
+        queueStatus: current.queue_status,
 
-        referralStatus:
-          current.referral_status,
+        referralStatus: current.referral_status,
       });
     }
 
@@ -1359,17 +1300,12 @@ async function receiveSymptomAI(
 
       const compatible = await db
         .from(REFERRAL_TABLE)
-        .update(
-          buildCompatiblePayload(payload)
-        )
+        .update(buildCompatiblePayload(payload))
         .eq("id", current.id)
         .select("*")
         .single();
 
-      if (
-        compatible.error ||
-        !compatible.data
-      ) {
+      if (compatible.error || !compatible.data) {
         return fail(
           "SymptomAI referral update failed.",
           503
@@ -1379,14 +1315,11 @@ async function receiveSymptomAI(
       result = compatible.data;
     }
   } else {
-    // ======================================
     // INSERT NEW SYMPTOMAI REFERRAL
-    // ======================================
 
     created = true;
 
-    const now =
-      new Date().toISOString();
+    const now = new Date().toISOString();
 
     const complete = await db
       .from(REFERRAL_TABLE)
@@ -1418,10 +1351,7 @@ async function receiveSymptomAI(
         .select("*")
         .single();
 
-      if (
-        compatible.error ||
-        !compatible.data
-      ) {
+      if (compatible.error || !compatible.data) {
         return fail(
           "SymptomAI referral insert failed.",
           503
@@ -1452,23 +1382,18 @@ async function receiveSymptomAI(
       updateMode,
 
       referralCode:
-        result.referral_code ||
-        referralCode,
+        result.referral_code || referralCode,
 
-      referralId:
-        result.id,
+      referralId: result.id,
 
       paymentStatus:
-        result.payment_status ||
-        "paid",
+        result.payment_status || "paid",
 
       queueStatus:
-        result.queue_status ||
-        "waiting",
+        result.queue_status || "waiting",
 
       referralStatus:
-        result.referral_status ||
-        "ready_for_doctor",
+        result.referral_status || "ready_for_doctor",
 
       message: created
         ? "Paid SymptomAI referral released to doctor inbox."
@@ -1486,16 +1411,13 @@ export async function GET() {
   return respond({
     ok: true,
 
-    service:
-      "CareScriber referral receiver",
+    service: "CareScriber referral receiver",
 
-    version: "2.2.0",
+    version: "2.3.0",
 
-    endpoint:
-      "/api/symptomai-referral",
+    endpoint: "/api/symptomai-referral",
 
-    table:
-      REFERRAL_TABLE,
+    table: REFERRAL_TABLE,
 
     configured: {
       supabaseUrl: Boolean(
@@ -1508,6 +1430,12 @@ export async function GET() {
 
       careScriberApiSecret: Boolean(
         process.env.CARESCRIBER_API_SECRET
+      ),
+
+      calgptReferralApiSecret: Boolean(
+        process.env.CALGPT_REFERRAL_API_SECRET?.trim() &&
+        process.env.CALGPT_REFERRAL_API_SECRET?.trim() !==
+          process.env.CARESCRIBER_API_SECRET?.trim()
       ),
     },
 
@@ -1535,8 +1463,7 @@ export async function GET() {
       caregiverBookingSupport: true,
 
       liveCaregiverInboxEnabled:
-        process.env.CALGPT_CAREGIVER_INBOX_VERIFIED ===
-        "true",
+        process.env.CALGPT_CAREGIVER_INBOX_VERIFIED === "true",
     },
 
     supportedSources: [
@@ -1560,12 +1487,9 @@ export async function GET() {
 // POST — RECEIVE REFERRALS
 // ==========================================
 
-export async function POST(
-  req: NextRequest
-) {
+export async function POST(req: NextRequest) {
   try {
-    const authentication =
-      validateApiSecret(req);
+    const authentication = validateApiSecret(req);
 
     if (!authentication.valid) {
       return fail(
@@ -1597,11 +1521,10 @@ export async function POST(
       );
     }
 
-    const referralCode =
-      normaliseReferralCode(
-        body.referralCode ||
-        body.referral_code
-      );
+    const referralCode = normaliseReferralCode(
+      body.referralCode ||
+      body.referral_code
+    );
 
     if (!referralCode) {
       return fail(
@@ -1614,23 +1537,34 @@ export async function POST(
       100
     )?.toLowerCase();
 
-    // ======================================
-    // CALGPT ROUTING
-    // ======================================
+    // Identify CalGPT referrals
+
+    const isCalGPT =
+      source === "calgpt" ||
+      referralCode.startsWith("CG-");
+
+    // Ensure each integration uses its own secret
 
     if (
-      source === "calgpt" ||
-      referralCode.startsWith("CG-")
+      (isCalGPT && authentication.scope !== "calgpt") ||
+      (!isCalGPT && authentication.scope !== "legacy")
     ) {
+      return fail(
+        "Invalid API authentication.",
+        401
+      );
+    }
+
+    // CALGPT ROUTING
+
+    if (isCalGPT) {
       return await receiveCalGPT(
         body,
         referralCode
       );
     }
 
-    // ======================================
     // EXISTING SYMPTOMAI ROUTING
-    // ======================================
 
     return await receiveSymptomAI(
       body,
