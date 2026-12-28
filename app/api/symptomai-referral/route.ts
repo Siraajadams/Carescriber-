@@ -1253,20 +1253,49 @@ async function receiveSymptomAI(
 
   // UPDATE EXISTING REFERRAL
 
-  if (current?.id) {
-    if (current.source === "calgpt") {
+    if (current?.id) {
+    const existingRow = current as ReferralRecord;
+
+    if (existingRow.source === "calgpt") {
+      return fail("Referral source mismatch.", 409);
+    }
+
+    // Protect existing clinical assignments and history.
+    const protectedStatuses = [
+      "accepted",
+      "completed",
+      "archived",
+      "cancelled",
+      "canceled",
+    ];
+
+    const hasClinicalHistory =
+      existingRow.assigned_doctor_id != null ||
+      existingRow.assigned_doctor_name != null ||
+      existingRow.accepted_at != null ||
+      existingRow.completed_at != null ||
+      existingRow.archived_at != null ||
+      protectedStatuses.includes(existingRow.queue_status) ||
+      protectedStatuses.includes(existingRow.referral_status);
+
+    const waiting =
+      existingRow.queue_status === "waiting" &&
+      existingRow.referral_status === "ready_for_doctor";
+
+    if (hasClinicalHistory && (
+      existingRow.payment_status !== "paid" || waiting
+    )) {
       return fail(
-        "Referral source mismatch.",
+        "Existing referral requires assignment or status reconciliation.",
         409
       );
     }
 
+    // A repeated payment notification must not reopen
+    // an accepted or completed consultation.
     if (
-      current.payment_status === "paid" &&
-      (
-        current.queue_status !== "waiting" ||
-        current.referral_status !== "ready_for_doctor"
-      )
+      existingRow.payment_status === "paid" &&
+      (hasClinicalHistory || !waiting)
     ) {
       return respond({
         success: true,
@@ -1275,39 +1304,86 @@ async function receiveSymptomAI(
         created: false,
 
         referralCode,
+        referralId: existingRow.id,
 
-        referralId: current.id,
+        paymentStatus: existingRow.payment_status,
+        queueStatus: existingRow.queue_status,
+        referralStatus: existingRow.referral_status,
 
-        paymentStatus: current.payment_status,
-
-        queueStatus: current.queue_status,
-
-        referralStatus: current.referral_status,
+        message: "Existing referral preserved.",
       });
     }
 
-    const complete = await db
-      .from(REFERRAL_TABLE)
-      .update(payload)
-      .eq("id", current.id)
-      .select("*")
-      .single();
+    // Atomic safeguards: only update if the referral
+    // remains unchanged and has no clinical assignment.
+    function guardedUpdate(values: ReferralRecord) {
+      let query = db
+        .from(REFERRAL_TABLE)
+        .update(values)
+        .eq("id", existingRow.id)
+        .is("assigned_doctor_id", null)
+        .is("assigned_doctor_name", null)
+        .is("accepted_at", null)
+        .is("completed_at", null);
+
+      if ("archived_at" in existingRow) {
+        query = query.is("archived_at", null);
+      }
+
+      const snapshotFields = [
+        "payment_status",
+        "queue_status",
+        "referral_status",
+        "source",
+        "updated_at",
+      ] as const;
+
+      for (const field of snapshotFields) {
+        const value = existingRow[field];
+
+        query = value == null
+          ? query.is(field, null)
+          : query.eq(field, value);
+      }
+
+      return query.select("*").maybeSingle();
+    }
+
+    const complete = await guardedUpdate(payload);
 
     if (!complete.error && complete.data) {
       result = complete.data;
+
+    } else if (!complete.error) {
+      return fail(
+        "Referral changed during processing. Retry required.",
+        503
+      );
+
     } else {
+      // Compatibility fallback is permitted only for
+      // missing-column errors, not clinical conflicts.
+      const compatibilityError = [
+        "42703",
+        "PGRST204",
+      ].includes(complete.error.code || "");
+
+      if (!compatibilityError) {
+        return fail(
+          "SymptomAI referral update failed.",
+          503
+        );
+      }
+
       updateMode = "compatible";
 
-      const compatible = await db
-        .from(REFERRAL_TABLE)
-        .update(buildCompatiblePayload(payload))
-        .eq("id", current.id)
-        .select("*")
-        .single();
+      const compatible = await guardedUpdate(
+        buildCompatiblePayload(payload)
+      );
 
       if (compatible.error || !compatible.data) {
         return fail(
-          "SymptomAI referral update failed.",
+          "Referral changed or compatibility update failed.",
           503
         );
       }
