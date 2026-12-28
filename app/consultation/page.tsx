@@ -894,6 +894,7 @@ decisions require clinician verification.
 
   return (
     <main
+      className="carescriber-ui"
       style={{
         minHeight: "100vh",
         background: "#eef4fb",
@@ -1026,7 +1027,7 @@ decisions require clinician verification.
           >
             {message}
           </div>
-        
+        )}
 
         <hr />
 
@@ -1118,14 +1119,13 @@ decisions require clinician verification.
 
         {selectedPatient && (
           <div
-  className="cs-patient"
-  style={{
-    background: "#f0fdf4",
-    padding: 20,
-    borderRadius: 15,
-    marginTop: 20,
-  }}
->
+            className="cs-patient"
+            style={{
+              background: "#f0fdf4",
+              padding: 20,
+              borderRadius: 15,
+              marginTop: 20,
+            }}
           >
             <h3>Selected Patient</h3>
 
