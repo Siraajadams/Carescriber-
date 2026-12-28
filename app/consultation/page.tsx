@@ -1118,12 +1118,14 @@ decisions require clinician verification.
 
         {selectedPatient && (
           <div
-            style={{
-              background: "#f0fdf4",
-              padding: 20,
-              borderRadius: 15,
-              marginTop: 20,
-            }}
+  className="cs-patient"
+  style={{
+    background: "#f0fdf4",
+    padding: 20,
+    borderRadius: 15,
+    marginTop: 20,
+  }}
+>
           >
             <h3>Selected Patient</h3>
 
