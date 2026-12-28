@@ -1026,7 +1026,7 @@ decisions require clinician verification.
           >
             {message}
           </div>
-        )}
+        
 
         <hr />
 
